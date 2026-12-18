@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThread, QUrl, Signal
-from PySide6.QtGui import QColor, QDesktopServices, QFont, QIcon, QPixmap
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -28,7 +28,9 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QMenu,
     QSpinBox,
+    QSystemTrayIcon,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -198,6 +200,7 @@ class MainWindow(QMainWindow):
         self.cfg = Config.load()
         self.worker: Worker | None = None
         self.items: list[dict] = []
+        self.tray = self._setup_tray()
 
         root = QWidget()
         self.setCentralWidget(root)
@@ -373,6 +376,15 @@ class MainWindow(QMainWindow):
         self.organize_check = QCheckBox("ترتيب ذكي في فولدرات")
         self.organize_check.setChecked(self.cfg.organize)
         row.addWidget(self.organize_check)
+        self.background_check = QCheckBox("تشغيل في الخلفية (متصفح مخفي)")
+        self.background_check.setChecked(self.cfg.headless)
+        self.background_check.setToolTip(
+            "التحميل يشتغل من غير ما يفتح متصفح قدامك. "
+            "سحب الروابط وتسجيل الدخول بيحتاجوا متصفح ظاهر أول مرة.")
+        row.addWidget(self.background_check)
+        self.btn_hide = QPushButton("تصغير للخلفية")
+        self.btn_hide.clicked.connect(self.hide_to_tray)
+        row.addWidget(self.btn_hide)
         row.addWidget(QLabel("دفعة:"))
         self.batch_spin = QSpinBox()
         self.batch_spin.setRange(1, 50)
@@ -457,8 +469,14 @@ class MainWindow(QMainWindow):
             "علّم على ملفات واضغط «تحميل المحدد»، أو حمّل المتبقي كله.")
 
     # -------------------------------------------------------------- actions
-    def apply_settings(self):
+    def apply_settings(self, action: str | None = None):
         self.cfg.organize = self.organize_check.isChecked()
+        # Scraping needs a visible browser (manual login + Files tab);
+        # downloads can run fully in the background once logged in.
+        self.cfg.headless = self.background_check.isChecked() and action != "scrape"
+        if action == "scrape" and self.background_check.isChecked():
+            self.log("ℹ️ سحب الروابط هيفتح المتصفح ظاهر عشان تسجيل الدخول، "
+                     "وبعدها التحميل يقدر يشتغل في الخلفية.")
         self.cfg.batch_size = self.batch_spin.value()
         self.cfg.max_retries = self.retries_spin.value()
 
@@ -471,7 +489,7 @@ class MainWindow(QMainWindow):
     def start_worker(self, action: str, items=None):
         if self.worker and self.worker.isRunning():
             return
-        self.apply_settings()
+        self.apply_settings(action)
         ext_text = self.ext_filter.currentText()
         ext_filter = None if ext_text == "كل الأنواع" else {f".{ext_text.lower()}"}
         limit = self.limit_spin.value() or None
@@ -521,11 +539,61 @@ class MainWindow(QMainWindow):
         if self.worker:
             self.worker.confirm_user_ready()
 
+    def _setup_tray(self):
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return None
+        icon_path = resource_path("assets/icon.png")
+        tray = QSystemTrayIcon(
+            QIcon(str(icon_path)) if icon_path.exists() else QIcon(), self)
+        tray.setToolTip(APP_NAME)
+        menu = QMenu()
+        show_action = QAction("إظهار التطبيق", self)
+        show_action.triggered.connect(self.show_from_tray)
+        stop_action = QAction("إيقاف الشغل الحالي", self)
+        stop_action.triggered.connect(self.stop_worker)
+        quit_action = QAction("خروج", self)
+        quit_action.triggered.connect(self.quit_app)
+        menu.addAction(show_action)
+        menu.addAction(stop_action)
+        menu.addSeparator()
+        menu.addAction(quit_action)
+        tray.setContextMenu(menu)
+        tray.activated.connect(
+            lambda reason: self.show_from_tray()
+            if reason == QSystemTrayIcon.ActivationReason.DoubleClick else None)
+        tray.show()
+        return tray
+
+    def hide_to_tray(self):
+        if self.tray is None:
+            self.showMinimized()
+            return
+        self.hide()
+        self.tray.showMessage(
+            APP_NAME,
+            "التطبيق شغال في الخلفية. دوس مرتين على الأيقونة عشان يظهر.",
+            QSystemTrayIcon.MessageIcon.Information, 4000)
+
+    def show_from_tray(self):
+        self.showNormal()
+        self.raise_()
+        self.activateWindow()
+
+    def quit_app(self):
+        if self.worker and self.worker.isRunning():
+            self.stop_worker()
+            self.worker.wait(5000)
+        QApplication.quit()
+
     def on_worker_done(self, message: str):
         self.set_busy(False)
         self.current_label.setText(message)
         self.log(message)
         self.refresh()
+        if self.tray is not None and not self.isVisible():
+            self.tray.showMessage(
+                APP_NAME, message,
+                QSystemTrayIcon.MessageIcon.Information, 6000)
 
     def import_csv(self):
         path, _ = QFileDialog.getOpenFileName(
@@ -564,6 +632,11 @@ class MainWindow(QMainWindow):
                 QUrl.fromLocalFile(str(Path(item["local_path"]).resolve())))
 
     def closeEvent(self, event):
+        # Closing while work runs just hides to the tray; it keeps going.
+        if self.worker and self.worker.isRunning() and self.tray is not None:
+            event.ignore()
+            self.hide_to_tray()
+            return
         if self.worker and self.worker.isRunning():
             answer = QMessageBox.question(
                 self, APP_NAME, "فيه شغل شغال. تقفل وتوقف؟")
